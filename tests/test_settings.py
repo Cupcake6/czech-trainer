@@ -60,7 +60,8 @@ class TestSettings(unittest.TestCase):
         s = Settings.from_dict({"freq_bias": 99, "gender": "bogus", "mode": "ukazovací zájmeno",
                                 "dataset": "bogus",
                                 "rounds": -3, "cells": ["GEN:SG", "XXX:ZZ"]})
-        self.assertEqual(s.dataset, "morflex")
+        self.assertEqual(s.dataset, "wiktionary")
+        self.assertEqual(s.legacy_dataset_notice, "bogus")
         self.assertLessEqual(s.freq_bias, 1.5)
         self.assertEqual(s.gender, "all")
         self.assertEqual(s.rounds, 1)

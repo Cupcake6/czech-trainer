@@ -45,8 +45,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="list saved presets and exit")
     p.add_argument("--presets-dir", default=None,
                    help="override the presets directory (default: $XDG_CONFIG_HOME/czech-trainer/presets)")
-    p.add_argument("--dataset", choices=list(DATASETS), default=None,
-                   help="initial dataset (overrides the preset's dataset)")
+    p.add_argument("--dataset", default=None,
+                   help="initial dataset (overrides the preset's dataset); legacy names fall back to wiktionary")
     args = p.parse_args(argv)
 
     presets_directory = Path(args.presets_dir) if args.presets_dir else None
@@ -60,10 +60,22 @@ def main(argv: list[str] | None = None) -> int:
             print("  (none)")
         return 0
 
+    # legacy dataset names (e.g. presets saved with dataset="morflex")
+    # fall back to the current dataset with a warning, never a crash
+    requested_dataset = args.dataset
+    if requested_dataset is not None and requested_dataset not in DATASETS:
+        print(f"warning: dataset {requested_dataset!r} no longer exists — "
+              "using 'wiktionary' instead", file=sys.stderr)
+        requested_dataset = "wiktionary"
+
     settings: Settings | None = None
     if args.preset:
         try:
             settings = load_preset(args.preset, presets_directory)
+            if settings.legacy_dataset_notice:
+                print(f"warning: preset {args.preset!r} uses the old "
+                      f"{settings.legacy_dataset_notice!r} database — "
+                      "switched to 'wiktionary'", file=sys.stderr)
         except FileNotFoundError:
             avail = ", ".join(list_presets(presets_directory)) or "(none)"
             print(f"Preset {args.preset!r} not found. Available: {avail}",
@@ -73,11 +85,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Could not load preset {args.preset!r}: {e}", file=sys.stderr)
             return 2
 
-    if args.dataset and settings is not None:
-        settings.dataset = args.dataset
+    if requested_dataset and settings is not None:
+        settings.dataset = requested_dataset
 
     try:
-        lex = Lexicon(str(dataset_path(args.dataset)) if args.dataset else args.db)
+        lex = Lexicon(str(dataset_path(requested_dataset)) if requested_dataset else args.db)
     except FileNotFoundError as e:
         print(e, file=sys.stderr)
         return 2
@@ -123,8 +135,8 @@ def main(argv: list[str] | None = None) -> int:
 
         from .tui import main_tui
 
-        if settings is None and args.dataset:
-            settings = Settings(rounds=args.rounds, dataset=args.dataset)
+        if settings is None and requested_dataset:
+            settings = Settings(rounds=args.rounds, dataset=requested_dataset)
         main_tui(lex, seed=args.seed, rounds=args.rounds, settings=settings,
                  autostart=args.preset is not None,
                  presets_directory=presets_directory)

@@ -56,7 +56,7 @@ python3 -m czech_trainer --demo 10 --cells GEN:SG,DAT:PL,LOC:SG
 The right panel entries are:
 
 - **Pády a čísla** — the cell table itself.
-- **Slova** — dataset (MorfFlex vs. Wiktionář/UniMorph, see Data below),
+- **Slova** —
   frequency bias (`0` = uniform sampling, `0.5` = √frequency
   default, `1` = proportional, *negative* = deliberately rare words) and
   the noun's gender (vše / maskulinum animováno / maskulinum neanimováno /
@@ -163,37 +163,36 @@ terminal.
   for future use, as is every row of the Wiktionary source — nothing is
   deleted wholesale.
 
-## Datasets (swappable)
+## Dataset
 
-Two datasets ship side by side in `data/` and are swappable in the
-**Slova** settings entry (and via `--dataset`, or the `dataset = …` line
-in a preset):
+One dataset ships: **Wiktionář (kaikki)** (`data/wiktionary.db`) —
+paradigms from kaikki.org's machine-readable Czech dictionary
+(Wiktextract extraction of English Wiktionary, CC BY-SA), aimed at
+codified standard Czech only: short predicative variants,
+colloquial-tagged forms, and obecná-čeština variants (`-ej`, INS PL
+`-ma`) are filtered out of the trainer paradigms (raw rows remain in
+`extra_forms`). Every form carries the tags Wiktionary itself assigns
+(case/number/gender/animacy); noun gender/animacy comes from its
+`{{cs-noun}}` templates. Regular adjective syncretisms collapsed by
+the extraction are restored from the lemma's own rows, and DAT/LOC SG
+`-u/-ovi` doublets are added per IJP. Pronouns are the same Wiktionary
+tables as above.
 
-- **MorfFlex** (`czech.db`, default) — the large MorfFlex conversion
-  above, with the codification corrections documented there. Also
-  includes Common Czech variants MorfFlex records.
-- **Wiktionář (kaikki)** (`wiktionary.db`) — paradigms from kaikki.org's
-  machine-readable Czech dictionary (Wiktextract extraction of English
-  Wiktionary, CC BY-SA): aimed at codified standard Czech only — short
-  predicative variants and colloquial-tagged forms are filtered out of
-  the trainer paradigms (raw rows remain in `extra_forms`). Every form
-  carries the tags Wiktionary itself assigns (case/number/gender/
-  animacy); noun gender/animacy comes from its `{{cs-noun}}` templates.
-  Regular adjective syncretisms collapsed by the extraction are restored
-  from the lemma's own rows, and DAT/LOC SG `-u/-ovi` doublets are added
-  per IJP, as in the MorfFlex builder. Pronouns are the same Wiktionary
-  tables as above.
+The earlier MorfFlex dataset (`czech.db`) has been removed — the
+database file is gone and it's no longer selectable; `scripts/build_db.py`
+is retained only as the legacy builder (and shared helpers). Presets
+saved with `dataset = "morflex"` still load: the app warns that the
+preset used the old database and switches to Wiktionář.
 
 Rebuild with:
 
 ```sh
-python3 scripts/build_db.py            # MorfFlex, downloads ~145 MB into data/_cache/
 python3 scripts/build_wiktionary_db.py # Wiktionář (kaikki dump, ~246 MB into data/_cache/)
 ```
 
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v   # stdlib only; DB tests are
-                                           # skipped if data/czech.db absent
+python3 -m unittest discover -s tests -v   # stdlib only; legacy MorfFlex
+                                           # tests skip if data/czech.db absent
 ```

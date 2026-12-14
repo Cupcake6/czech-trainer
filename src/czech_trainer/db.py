@@ -33,18 +33,19 @@ from .model import (
     normalise_case,
 )
 
-DATA_FILENAME = "czech.db"
+DATA_FILENAME = "wiktionary.db"
 
-# Swappable datasets (same schema; see scripts/build_db.py and
-# scripts/build_wiktionary_db.py): key -> (filename in data/, display label)
+# Datasets (same schema; see scripts/build_wiktionary_db.py — the MorfFlex
+# dataset was removed; unknown/legacy keys such as "morflex" in old presets
+# fall back to the current dataset instead of failing):
+# key -> (filename in data/, display label)
 DATASETS: dict[str, tuple[str, str]] = {
-    "morflex": ("czech.db", "MorfFlex"),
-    "wiktionary": ("wiktionary.db", "Wiktionář (UniMorph)"),
+    "wiktionary": ("wiktionary.db", "Wiktionář (kaikki)"),
 }
 
 
 def dataset_path(key: str) -> Path:
-    filename = DATASETS.get(key, DATASETS["morflex"])[0]
+    filename = DATASETS.get(key, DATASETS["wiktionary"])[0]
     return default_db_path().parent / filename
 
 # Phrase-type modes selectable in the menu (key ``t``): name -> template weights.
@@ -94,12 +95,25 @@ class Lexicon:
         if not self.path.exists():
             raise FileNotFoundError(
                 f"Lexicon database not found: {self.path}\n"
-                "Build it first:  python3 scripts/build_db.py"
+                "Build it first:  python3 scripts/build_wiktionary_db.py"
             )
-        self._conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+        self._conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True,
+                                     check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._loaded: list[_Loaded] | None = None
         self._seen_nouns: set[int] = set()
+        self._nouns_cache: dict[str, list[_Loaded]] = {}
+        self._agreeing_cache: dict[tuple[str | None, ...], list[_Loaded]] = {}
+
+    def preload(self) -> None:
+        """Load paradigms and build the noun/agreeing pools (idempotent).
+
+        Safe to call from a worker thread; the TUI calls this off the UI
+        thread so the first session doesn't freeze the interface."""
+        self._load()
+        self._nouns("all")
+        for kinds in ((None,), ("DEMONSTRATIVE",), ("POSSESSIVE",), ("PERSONAL",)):
+            self._agreeing(kinds)
 
     # -- lifecycle ---------------------------------------------------------
     def close(self) -> None:
@@ -141,14 +155,18 @@ class Lexicon:
                 freq_rank=r["freq_rank"],
                 freq_count=r["freq_count"],
             )
-            for r in self._conn.execute("SELECT * FROM lexemes")
+            # trainer lexemes only (verbs etc. stay in the DB for future use,
+            # but aren't loaded into memory)
+            for r in self._conn.execute(
+                "SELECT * FROM lexemes WHERE pos IN ('N', 'ADJ', 'PRON')")
         }
         by_lex: dict[int, _Loaded] = {
             i: _Loaded(lexeme=lx, paradigms={}) for i, lx in lexemes.items()
         }
         # forms arrive ordered by variant priority (`ord`)
         for r in self._conn.execute(
-            "SELECT * FROM forms ORDER BY lexeme_id, ord"
+            "SELECT f.* FROM forms f JOIN lexemes l ON l.id=f.lexeme_id "
+            "WHERE l.pos IN ('N', 'ADJ', 'PRON') ORDER BY f.lexeme_id, f.ord"
         ):
             loaded = by_lex.get(r["lexeme_id"])
             if loaded is None:
@@ -253,6 +271,8 @@ class Lexicon:
         return True
 
     def _nouns(self, gender_filter: str = "all") -> list[_Loaded]:
+        if gender_filter in self._nouns_cache:
+            return self._nouns_cache[gender_filter]
         out = []
         for loaded in self._load():
             lx = loaded.lexeme
@@ -267,23 +287,21 @@ class Lexicon:
             if len({v[0] for v in comp.forms.values()}) < 4:
                 continue  # (near-)indeclinable: nothing to practise
             out.append(loaded)
+        self._nouns_cache[gender_filter] = out
         return out
 
     def _agreeing(self, kinds: tuple[str | None, ...]) -> list[_Loaded]:
-        return [
-            loaded
-            for loaded in self._load()
-            if loaded.lexeme.pos in ("ADJ", "PRON")
-            and loaded.lexeme.kind in kinds
-        ]
+        if kinds not in self._agreeing_cache:
+            self._agreeing_cache[kinds] = [
+                loaded
+                for loaded in self._load()
+                if loaded.lexeme.pos in ("ADJ", "PRON")
+                and loaded.lexeme.kind in kinds
+            ]
+        return self._agreeing_cache[kinds]
 
     def _personal_pronouns(self) -> list[_Loaded]:
-        return [
-            loaded
-            for loaded in self._load()
-            if loaded.lexeme.pos == "PRON"
-            and loaded.lexeme.kind == "PERSONAL"
-        ]
+        return self._agreeing(("PERSONAL",))
 
     # -- phrase generation -----------------------------------------------------
     def reset_seen(self) -> None:

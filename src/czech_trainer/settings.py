@@ -50,7 +50,10 @@ def _clamp(value: float, lo: float, hi: float) -> float:
 class Settings:
     cells: set[Cell] = field(default_factory=lambda: {Cell("GEN", "SG"), Cell("DAT", "SG")})
     rounds: int = 5
-    dataset: str = "morflex"
+    dataset: str = "wiktionary"
+    # set when a preset named a dataset that no longer exists (e.g. the
+    # removed "morflex"): the UI/CLI warns the user it was switched over
+    legacy_dataset_notice: str | None = field(default=None, repr=False)
     freq_bias: float = 0.5
     gender: str = "all"
     weight_adjective: float = 1.0
@@ -97,7 +100,7 @@ class Settings:
             "# freq_bias: 0 = rovnoměrné, 0.5 = odmocnina (výchozí), 1 = přímo úměrné,\n"
             "#            záporné = záměrně vzácná slova\n"
             "# gender: all | MASC_ANIM | MASC_INAN | FEM | NEUT\n"
-            "# dataset: morflex | wiktionary\n"
+            "# dataset: wiktionary\n"
             + (f'name = "{name}"\n' if name else "")
             + f"rounds = {int(self.rounds)}\n"
             + f"freq_bias = {self.freq_bias:g}\n"
@@ -123,7 +126,11 @@ class Settings:
         g = str(data.get("gender", s.gender))
         s.gender = g if g in GENDER_OPTIONS else "all"
         ds = str(data.get("dataset", s.dataset))
-        s.dataset = ds if ds in DATASET_OPTIONS else "morflex"
+        if ds in DATASET_OPTIONS:
+            s.dataset = ds
+        else:
+            s.dataset = "wiktionary"
+            s.legacy_dataset_notice = ds
         # (an old "mode = ..." key from earlier presets is simply ignored)
         for attr in ("weight_adjective", "weight_demonstrative", "weight_possessive"):
             try:

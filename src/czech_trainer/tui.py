@@ -13,6 +13,7 @@ alias.  ``Esc`` is not used anywhere.
 """
 from __future__ import annotations
 
+import asyncio
 import random
 
 from rich.text import Text
@@ -25,8 +26,6 @@ from textual.widgets import DataTable, Input, ListItem, ListView, Static
 
 from .db import DATASETS, Lexicon, dataset_path
 from .settings import (
-    DATASET_LABELS,
-    DATASET_OPTIONS,
     BIAS_MAX,
     BIAS_MIN,
     BIAS_STEP,
@@ -499,12 +498,6 @@ def _cycle_row(label, options, get_index, set_index, fmt, hint=""):
 
 def _word_rows(s: Settings) -> list[_StepperRow]:
     return [
-        _cycle_row("Databáze",
-                   DATASET_OPTIONS,
-                   lambda: DATASET_OPTIONS.index(s.dataset),
-                   lambda i: setattr(s, "dataset", DATASET_OPTIONS[i]),
-                   lambda d: DATASET_LABELS[d],
-                   "morflex = velká, wiktionář = jen spisovné tvary"),
         _num_row("Frekvence slov (bias)",
                  lambda: s.freq_bias, lambda v: setattr(s, "freq_bias", v),
                  BIAS_MIN, BIAS_MAX, BIAS_STEP, lambda v: f"{v:+.2f}",
@@ -872,8 +865,24 @@ class MenuScreen(Screen):
         table = self.query_one("#table", DataTable)
         table.cursor_coordinate = Coordinate(0, 0)
         self._refresh_all()
+        self._maybe_show_legacy_notice()
+        self.run_worker(self._preload(), exclusive=False)
         if self._app.autostart:
             self.call_later(self._start_session)
+
+    async def _preload(self) -> None:
+        try:
+            lexicon = self._app.lexicon_for(self._app.settings.dataset)
+        except Exception:
+            return
+        await asyncio.to_thread(lexicon.preload)
+
+    def _maybe_show_legacy_notice(self) -> None:
+        legacy = self._app.settings.legacy_dataset_notice
+        if legacy:
+            self._refresh_info(
+                f"Pozor: preset používal starou databázi ({legacy}) — "
+                "přepnuto na Wiktionář (kaikki).")
 
     # ---------------------------------------------------------------- rendering
     def _refresh_all(self) -> None:
@@ -929,10 +938,10 @@ class MenuScreen(Screen):
                 text.append(f"   {row.hint}", style=MUTED)
             self.query_one(f"#row-{eid}-{ri}", Static).update(text)
 
-    def _refresh_info(self, msg: str | None = None, ok: bool = False) -> None:
+    def _refresh_info(self, msg: str | None = None, ok: bool = False, style: str | None = None) -> None:
         if msg is not None:
             self.query_one("#info", Static).update(
-                Text(msg, style=GREEN if ok else RED))
+                Text(msg, style=style or (GREEN if ok else RED)))
             return
         app = self._app
         text = Text()
@@ -965,6 +974,7 @@ class MenuScreen(Screen):
         await self.app.push_screen_wait(screen)
         self._refresh_table()
         self._refresh_all()
+        self._maybe_show_legacy_notice()
 
     async def _save_flow(self) -> None:
         name = await self.app.push_screen_wait(
@@ -993,9 +1003,11 @@ class MenuScreen(Screen):
         try:
             lexicon = app.lexicon_for(s.dataset)
         except FileNotFoundError:
-            fname = DATASETS.get(s.dataset, DATASETS["morflex"])[0]
+            fname = DATASETS.get(s.dataset, DATASETS["wiktionary"])[0]
             self._refresh_info(f"Databáze {s.dataset!r} chybí (data/{fname}) — spusť příslušný builder ve scripts/.")
             return
+        self._refresh_info("Načítám databázi…", style=SUBTEXT)
+        await asyncio.to_thread(lexicon.preload)
         lexicon.reset_seen()
         try:
             results = await self.app.push_screen_wait(
@@ -1150,9 +1162,11 @@ class TrainerApp(App):
                 self._lexicons[k] = lexicon
                 break
         else:
-            self._lexicons["morflex"] = lexicon  # custom --db path: assume morflex format
+            self._lexicons["wiktionary"] = lexicon  # custom --db path: treat as the (only) dataset
 
     def lexicon_for(self, key: str) -> Lexicon:
+        if key not in DATASETS:
+            key = "wiktionary"  # legacy keys (e.g. "morflex" in old presets)
         if key not in self._lexicons:
             self._lexicons[key] = Lexicon(dataset_path(key))
         return self._lexicons[key]

@@ -12,7 +12,8 @@ from czech_trainer.model import CASES, NUMBERS, Cell  # noqa: E402
 ALL_CELLS = [Cell(c, n) for c in CASES for n in NUMBERS]
 
 
-@unittest.skipUnless(default_db_path().exists(), "data/czech.db not built (run scripts/build_db.py)")
+@unittest.skipUnless((Path(__file__).resolve().parents[1] / "data" / "czech.db").exists(),
+                   "MorfFlex dataset removed (data/czech.db absent) — class skipped")
 class TestLexicon(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -176,6 +177,14 @@ class TestWiktionaryLexicon(unittest.TestCase):
         import random
         ph = self.lex.random_phrase(ALL_CELLS, rng=random.Random(1))
         self.assertTrue(ph.has_cells(ALL_CELLS))
+
+    def test_kamo_vocative_phantom_excluded(self):
+        # "kámo" is the vocative of kámoš promoted to a fake lemma by
+        # Wiktionary; IJP lists only kámoš (m. živ., slang.).
+        self.assertEqual(self.lex.paradigm("kámo", "N"), [])
+        kamos = self.lex.paradigm("kámoš", "N")[0]
+        self.assertEqual(kamos.lexeme.animacy, "ANIM")
+        self.assertEqual(kamos.forms[Cell("ACC", "SG")], ("kámoše",))
 
     def test_masc_animate_adjective_not_polluted_by_inanimate(self):
         # Regression (log row "ti dobré lvi"): the extraction's untagged

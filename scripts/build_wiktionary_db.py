@@ -107,10 +107,10 @@ def main() -> int:
                 continue
             pos = {"noun": "N", "adj": "ADJ", "pron": "PRON", "verb": "V", "adv": "ADV"}.get(pos, pos)
             n_entries += 1
-            g = groups.setdefault((word, pos), {"forms": [], "head": []})
-            head = _head_gender(e)
-            if head:
-                g["head"].append(head)
+            # split noun homonyms by the gender the entry itself declares
+            # (e.g. druh: one m-an entry + one m-in entry) — never merge them
+            head_key = _head_gender(e) if pos == "N" else None
+            g = groups.setdefault((word, pos, head_key), {"forms": []})
             for form in e.get("forms") or []:
                 text = form.get("form", "")
                 tags = form.get("tags") or []
@@ -120,14 +120,14 @@ def main() -> int:
 
     # ---- lexemes + frequency ranks (per pos) -------------------------------
     scores: Counter[tuple[str, str]] = Counter()
-    for (word, pos), g in groups.items():
+    for (word, pos, _hk), g in groups.items():
         seen = set()
         for text, _tags in g["forms"]:
             if text not in seen:
                 seen.add(text)
                 scores[(word, pos)] += freq.get(text, 0)
     ranks: dict[tuple[str, str], int] = {}
-    for pos in {p for _, p in groups}:
+    for pos in {k[1] for k in groups}:
         ranked = sorted(((s, w) for (w, p), s in scores.items() if p == pos), reverse=True)
         for i, (_s, w) in enumerate(ranked, start=1):
             ranks[(w, pos)] = i
@@ -137,19 +137,19 @@ def main() -> int:
     extra_rows: list[tuple] = []
     idx_of: dict[tuple[str, str], int] = {}
 
-    def lexeme_idx(word, pos, gender=None, animacy=None, kind=None):
-        key = (word, pos)
+    def lexeme_idx(word, pos, gender=None, animacy=None, kind=None, head_key=None):
+        key = (word, pos, head_key)
         if key not in idx_of:
             idx_of[key] = len(lexicon_rows) + 1
             lexicon_rows.append((word, pos, gender, animacy, kind,
-                                 ranks.get(key), scores.get(key, 0)))
+                                 ranks.get((word, pos)), scores.get((word, pos), 0)))
         return idx_of[key]
 
-    for word, pos in groups:
-        lexeme_idx(word, pos)
+    for (word, pos, hk) in groups:
+        lexeme_idx(word, pos, hk[0] if hk else None, hk[1] if hk else None, head_key=hk)
     # extra_forms: every form of every entry, verbatim (nothing deleted)
-    for (word, pos), g in groups.items():
-        idx = idx_of[(word, pos)]
+    for (word, pos, hk), g in groups.items():
+        idx = idx_of[(word, pos, hk)]
         seen = set()
         for text, tags in g["forms"]:
             tag = " ".join(tags)
@@ -157,7 +157,24 @@ def main() -> int:
                 seen.add((text, tag))
                 extra_rows.append((idx, text, tag))
 
-    def paradigm_buckets(word, pos):
+    def _obcena_counterparts(std_form: str) -> set[str]:
+        """Obecná-čeština counterparts of a standard form (same cell):
+        adj. -ý->-ej, -ých->-ejch, -ého->-ejho, -ému->-ejmu, -ým->-ejma/-ejm,
+        -é->-ý (masc. inan. NOM PL); noun INS PL -ami->-ama."""
+        out = set()
+        for suf, rep in (("ých", "ejch"), ("ého", "ejho"), ("ému", "ejmu"),
+                         ("ým", "ejma"), ("ý", "ej"), ("é", "ý")):
+            if std_form.endswith(suf):
+                out.add(std_form[: -len(suf)] + rep)
+        if std_form.endswith("ým"):
+            out.add(std_form[:-2] + "ejm")
+        if std_form.endswith("ami"):
+            out.add(std_form[:-2] + "ama")
+        if std_form.endswith("mi"):
+            out.add(std_form[:-1] + "a")  # INS PL obecná: všemi->všema, mužskými->mužskýma
+        return out
+
+    def paradigm_buckets(forms_list):
         """Tagged forms -> {(gender, animacy, case, number): [forms]}.
 
         Forms carrying a register tag (colloquial/dialectal/…) or template
@@ -167,7 +184,7 @@ def main() -> int:
         already filled with a different form -> this one is the other)."""
         buckets: dict[tuple, list[str]] = defaultdict(list)
         numberless = []
-        for text, tags in groups[(word, pos)]["forms"]:
+        for text, tags in forms_list:
             if set(tags) & BAD_TAGS or not text.isalpha():
                 continue
             case = _case_of(tags)
@@ -211,6 +228,14 @@ def main() -> int:
             bucket = buckets.setdefault((gender, animacy, case, num), [])
             if text not in bucket and len(bucket) < 4:
                 bucket.append(text)
+        # drop obecná-čeština variants when the standard counterpart is in
+        # the same bucket (raw rows stay in extra_forms)
+        for key, variants in list(buckets.items()):
+            if len(variants) >= 2:
+                keep = [v for v in variants
+                        if not any(v in _obcena_counterparts(u) for u in variants if u != v)]
+                if keep:
+                    buckets[key] = keep
         return buckets
 
     def buckets_to_cells(buckets):
@@ -221,25 +246,34 @@ def main() -> int:
                     cells[(case, num)].append(v)
         return dict(cells)
 
-    # ---- trainer paradigms: nouns -------------------------------------------
-    candidates: dict[str, dict[tuple[str, str], list[str]]] = {}
-    for (word, pos) in sorted(groups):
-        if pos != "N" or not word[:1].islower() or not word.isalpha():
+    # ---- trainer paradigms: nouns (per-entry, never merged across homonyms)
+    noun_paradigms: dict[tuple, dict[tuple, list[str]]] = {}
+    noun_meta: dict[tuple, tuple[str, str | None]] = {}
+    # "kámo" is the vocative of kámoš (slang "buddy") promoted by Wiktionary
+    # to a lemma with a generated paradigm (káma...); IJP lists only kámoš
+    # (m. živ., slang.), so kámo is excluded from trainer paradigms.
+    TRAINER_EXCLUDE_NOUNS = {"kámo"}
+    for (word, pos, hk), g in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2]))):
+        if pos != "N" or not word[:1].islower() or not word.isalpha() or word in TRAINER_EXCLUDE_NOUNS:
             continue
-        cells = buckets_to_cells(paradigm_buckets(word, pos))
-        if len(cells) == 14 and len({v[0] for v in cells.values()}) >= 4:
-            candidates[word] = cells
-    noun_paradigms: dict[tuple[str, str], dict[tuple, list[str]]] = {}
-    noun_meta: dict[str, tuple[str, str | None]] = {}
-    for word, cells in candidates.items():
-        head = groups[(word, "N")]["head"]
-        gender_anim = head[0] if head and len(set(head)) == 1 else None
+        cells = buckets_to_cells(paradigm_buckets(g["forms"]))
+        if len(cells) != 14 or len({v[0] for v in cells.values()}) < 4:
+            continue
+        gender_anim = hk
+        # Wiktionary template errors (verified against IJP / the paradigm
+        # forms themselves): flamendr and mandelík are declared "f" in their
+        # cs-noun templates but are masculine animate (flamendra, flamendrovi;
+        # IJP: flamendr m. živ., NOM PL flamendři).
+        if word in ("flamendr", "mandelík"):
+            gender_anim = ("MASC", "ANIM")
         if gender_anim is None:
-            # unanimous gender across tagged forms of the paradigm itself
+            # fallback: unanimous gender across *case-tagged* forms of this
+            # entry only (a bare [feminine] female-equivalent row must not
+            # count — that is exactly how "druh" got misread as feminine)
             genders = set()
             anims = set()
-            for text, tags in groups[(word, "N")]["forms"]:
-                if set(tags) & BAD_TAGS:
+            for text, tags in g["forms"]:
+                if set(tags) & BAD_TAGS or not _case_of(tags):
                     continue
                 gg = _gender_of(tags)
                 if gg:
@@ -252,18 +286,41 @@ def main() -> int:
                                next(iter(anims)) if len(anims) == 1 else None)
         if gender_anim is None:
             continue
+        # Wiktextract artifact: bogus dat/loc poddůstojnicovi (fem. dat. sg
+        # is poddůstojnici) — never hand it to the trainer.
+        if word == "poddůstojnice":
+            for _c in ("DAT", "LOC"):
+                _k = (_c, "SG")
+                if _k in cells:
+                    cells[_k] = [v for v in cells[_k] if v != "poddůstojnicovi"]
         gender, animacy = gender_anim
-        noun_meta[word] = (gender, animacy)
-        noun_paradigms[(word, "N")] = {
+        noun_meta[(word, hk)] = (gender, animacy)
+        noun_paradigms[(word, "N", hk)] = {
             (gender, animacy, case, num): list(vs[:4])
             for (case, num), vs in cells.items()
         }
-    n_var = B.add_dat_loc_variants(noun_paradigms, noun_meta)
+    # IJP DAT/LOC SG doublets, per paradigm (stem from its GEN SG form);
+    # masc.-animate only — the rule must never touch fem./neut. paradigms
+    n_var = 0
+    for (lemma, _pos, _hk), forms in noun_paradigms.items():
+        gender, animacy = noun_meta[(lemma, _hk)]
+        if gender != "MASC" or animacy != "ANIM":
+            continue
+        gen_forms = forms.get((gender, animacy, "GEN", "SG")) or []
+        if not gen_forms:
+            continue
+        for case in ("DAT", "LOC"):
+            key = (gender, animacy, case, "SG")
+            if key in forms:
+                variant = B.dat_loc_variant(lemma, gen_forms[0], forms[key][0])
+                if variant and variant not in forms[key]:
+                    forms[key].append(variant)
+                    n_var += 1
     B.log(f"added {n_var} DAT/LOC SG variants (IJP)")
     n_trainer = 0
-    for (lemma, pos), forms in sorted(noun_paradigms.items()):
-        gender, animacy = noun_meta[lemma]
-        idx = lexeme_idx(lemma, pos, gender, animacy)
+    for (lemma, pos, hk), forms in sorted(noun_paradigms.items()):
+        gender, animacy = noun_meta[(lemma, hk)]
+        idx = lexeme_idx(lemma, pos, gender, animacy, head_key=hk)
         lexicon_rows[idx - 1] = (lemma, pos, gender, animacy, None,
                                  ranks.get((lemma, pos)), scores.get((lemma, pos), 0))
         for (g, a, case, num), variants in sorted(forms.items(), key=lambda kv: tuple(x or "" for x in kv[0])):
@@ -311,12 +368,12 @@ def main() -> int:
             forms[("FEM", None, "INS", "SG")] = list(forms_of("FEM", "ACC", "SG"))
 
     n_adj = 0
-    for (word, pos) in sorted(groups):
+    for (word, pos, _hk), gdata in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2]))):
         if pos != "ADJ" or not word[:1].islower() or not word.isalpha():
             continue
         if word == "kafrový":
             continue  # kaikki hands its fem. obliques as obecná "kafrovej" — not trusted for training
-        forms = paradigm_buckets(word, pos)
+        forms = paradigm_buckets(gdata["forms"])
         fill_adj_syncretisms(forms)
         complete = True
         for g in ("MASC", "FEM", "NEUT"):
@@ -338,9 +395,9 @@ def main() -> int:
     # ---- pronouns -------------------------------------------------------------
     pron_forms: dict[str, dict] = {}
     for word, kind in B.PRONOUN_KINDS.items():
-        if (word, "PRON") not in groups:
+        if (word, "PRON", None) not in groups:
             continue
-        buckets = paradigm_buckets(word, "PRON")
+        buckets = paradigm_buckets(groups[(word, "PRON", None)]["forms"])
         if buckets:
             pron_forms[word] = buckets
     missing = [w for w in B.PRONOUN_KINDS if w not in pron_forms]
